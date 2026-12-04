@@ -51,9 +51,13 @@ Every client goes through it: the CLI today; the daemon, browser extension, desk
 4. Persist the lease (`denied`, `quoted` or `awaiting_approval`) and audit events in one transaction.
 5. `accept`: re-check current policy gates and capacity, authorise payment if needed, reserve whole devices.
    This is a compare-and-swap on the lease state inside an `IMMEDIATE` transaction.
-6. `start` → `complete` or `revoke`: bill reserved time, capture payment, issue a receipt.
+6. `start` re-evaluates the policy for the actual interval on the lease's own devices (schedule, idle,
+   temperature, sharing, identity, rules). Then `complete` or `revoke` bills reserved time, captures payment
+   with the adapter that authorised it, and issues a receipt. Payment failures are recorded and never block
+   completion or revocation.
 7. `sweep` runs before every operation: expires stale quotes, approvals and authorisations, and completes
-   leases whose reservation has run out.
+   leases whose reservation has run out. Each lease is processed in its own transaction; a lease that cannot be
+   processed is quarantined and reported, so it never blocks other operations.
 
 ## Concurrency and double allocation
 

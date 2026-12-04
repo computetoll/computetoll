@@ -25,7 +25,7 @@ root (the same as setting `COMPUTE_TOLL_HOME`).
 | `leases receipt ID` | Print the receipt. |
 | `revoke ID [--reason R] [--elapsed D]` | Owner revocation. Changes the lease record; it does not kill processes. |
 | `audit list [--lease ID] [--kind K] [--limit N]` | Audit events. |
-| `audit verify` | Recompute the hash chain. |
+| `audit verify [--expect-head SEQ:HASH]` | Recompute the hash chain, check lease records and receipts against it, and print the head. Record the head somewhere off this machine; passing it back later detects truncation and rewrites. |
 | `audit prune` | Delete events and finished leases older than `audit.retention_days`. |
 | `config path` | Show file locations. |
 | `doctor` | Check configuration, permissions, policy, audit chain, payments and hardware backends. |
@@ -45,10 +45,11 @@ Durations use `d`, `h`, `m` and `s`, for example `60m`, `1h30m` or `90s`. A bare
 | 6 | Invalid lease transition or conflict |
 | 7 | Replay, expired request or expired quote |
 | 8 | Invalid request |
-| 9 | Capacity exhausted, or acceptance refused by current policy |
+| 9 | Capacity exhausted (`CAPACITY_EXHAUSTED`) or refused by the current policy at accept/start (`POLICY_REFUSED`) |
 | 10 | Payment declined or payments disabled |
 | 11 | Hardware error |
 
+Human output escapes terminal control and bidi characters; a closed pipe (`| head`) ends output quietly.
 In `--json` mode, errors are printed to stdout as `{"error": {"code": "...", "message": "..."}}`.
 
 ## File locations

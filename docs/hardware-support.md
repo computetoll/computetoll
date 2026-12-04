@@ -12,8 +12,16 @@
 
 ## NVIDIA / NVML
 
-- Uses `nvml-wrapper` 0.13, which loads `libnvidia-ml.so` (Linux) or `nvml.dll` (Windows) at runtime. The CUDA
-  Toolkit is **not** required; the NVIDIA driver is.
+- Uses `nvml-wrapper` 0.13 at runtime. The CUDA Toolkit is **not** required; the NVIDIA driver is.
+- **Linux:** `libnvidia-ml.so.1` through the dynamic linker's normal search, which does not include the working
+  directory.
+- **Windows:** `nvml.dll` is loaded only from an absolute path: `%SystemRoot%\System32\nvml.dll`, then
+  `%ProgramFiles%\NVIDIA Corporation\NVSMI\nvml.dll`. It is never loaded by bare name, because that would let
+  Windows search the application and working directories.
+- **macOS and other platforms:** NVML is not compiled at all.
+- NVML is loaded only by commands that need hardware (`devices`, `watch`, `status`, `doctor`, `quote` with a
+  requester, `simulate-request`, `leases accept` and `leases start`).
+- Devices are identified and re-opened by UUID. A device whose UUID cannot be read is skipped.
 - Reads: name, UUID, total and used memory, GPU utilisation, temperature, power draw, driver version and
   compute processes (PID and GPU memory).
 - Each metric that fails is reported as `unavailable` with a reason (`not_supported`, `no_permission`,

@@ -81,7 +81,7 @@ impl HardwareBackend for MockBackend {
                 backend: "mock".into(),
                 kind: ResourceKind::Gpu,
                 memory_total_bytes: Metric::from_option(
-                    d.memory_total_mib.map(|m| m * MIB),
+                    d.memory_total_mib.and_then(|m| m.checked_mul(MIB)),
                     Unavailable::NotSupported,
                 ),
                 driver_version: Metric::available("mock".into()),
@@ -103,11 +103,11 @@ impl HardwareBackend for MockBackend {
                 Unavailable::NotSupported,
             ),
             memory_used_bytes: Metric::from_option(
-                d.memory_used_mib.map(|m| m * MIB),
+                d.memory_used_mib.and_then(|m| m.checked_mul(MIB)),
                 Unavailable::NotSupported,
             ),
             memory_total_bytes: Metric::from_option(
-                d.memory_total_mib.map(|m| m * MIB),
+                d.memory_total_mib.and_then(|m| m.checked_mul(MIB)),
                 Unavailable::NotSupported,
             ),
             temperature_celsius: Metric::from_option(
@@ -115,7 +115,7 @@ impl HardwareBackend for MockBackend {
                 Unavailable::NotSupported,
             ),
             power_milliwatts: Metric::from_option(
-                d.power_watts.map(|w| w * 1000),
+                d.power_watts.and_then(|w| w.checked_mul(1000)),
                 Unavailable::NotSupported,
             ),
             health: Health::Healthy,

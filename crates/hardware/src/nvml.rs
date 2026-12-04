@@ -1,6 +1,18 @@
 //! NVIDIA backend via NVML. `libnvidia-ml` is loaded at runtime; the CUDA
 //! Toolkit is not required. Every metric failure is mapped to an explicit
 //! [`Unavailable`] reason rather than a zero.
+//!
+//! # Library loading
+//!
+//! * Linux: `libnvidia-ml.so.1` through the dynamic linker's normal search
+//!   (never the working directory).
+//! * Windows: only absolute paths inside the system directory or the NVIDIA
+//!   install directory. A bare `nvml.dll` would let Windows search the
+//!   application and working directories, so a planted DLL could run.
+//! * Other platforms: not compiled at all.
+//!
+//! Devices are identified and re-opened by UUID only, so ids are stable even
+//! if enumeration order changes.
 
 use crate::metric::{Metric, Unavailable};
 use crate::{Device, HardwareBackend, HardwareError, Health, ProcessUsage, Telemetry, Vendor};
@@ -17,13 +29,46 @@ pub struct NvmlBackend {
 impl NvmlBackend {
     /// Initialise NVML. Fails gracefully when the library or driver is missing.
     pub fn init() -> Result<Self, HardwareError> {
-        Nvml::init().map(|nvml| NvmlBackend { nvml }).map_err(|e| {
-            HardwareError::BackendUnavailable {
-                backend: "nvml",
-                detail: describe_init_error(&e),
-            }
-        })
+        let unavailable = |detail: String| HardwareError::BackendUnavailable {
+            backend: "nvml",
+            detail,
+        };
+        #[cfg(windows)]
+        let result = {
+            let path = windows_library_path().ok_or_else(|| {
+                unavailable("nvml.dll not found in the system or NVIDIA directories; no NVIDIA driver installed".into())
+            })?;
+            Nvml::builder().lib_path(path.as_os_str()).init()
+        };
+        #[cfg(not(windows))]
+        let result = Nvml::init();
+        result
+            .map(|nvml| NvmlBackend { nvml })
+            .map_err(|e| unavailable(describe_init_error(&e)))
     }
+}
+
+/// Absolute candidate locations for `nvml.dll`. Never a bare file name.
+#[cfg(windows)]
+fn windows_library_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    [
+        system_root.join("System32").join("nvml.dll"),
+        program_files
+            .join("NVIDIA Corporation")
+            .join("NVSMI")
+            .join("nvml.dll"),
+    ]
+    .into_iter()
+    .find(|p| p.is_absolute() && p.is_file())
 }
 
 fn describe_init_error(e: &NvmlError) -> String {
@@ -71,7 +116,9 @@ impl HardwareBackend for NvmlBackend {
                 // A device that cannot be opened is skipped, not fatal.
                 Err(_) => continue,
             };
-            let uuid = dev.uuid().unwrap_or_else(|_| format!("index-{index}"));
+            // A device without a readable UUID is skipped: an index-based id
+            // could change and let the same GPU be allocated twice.
+            let Ok(uuid) = dev.uuid() else { continue };
             out.push(Device {
                 id: format!("nvml:{uuid}"),
                 index,
@@ -88,7 +135,8 @@ impl HardwareBackend for NvmlBackend {
 
     fn telemetry(&self, device: &Device) -> Result<Telemetry, HardwareError> {
         let sampled_at = jiff::Timestamp::now();
-        let dev = match self.nvml.device_by_index(device.index) {
+        let uuid = device.id.strip_prefix("nvml:").unwrap_or(&device.id);
+        let dev = match self.nvml.device_by_uuid(uuid) {
             Ok(d) => d,
             Err(e) => {
                 let r = reason(&e);

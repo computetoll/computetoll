@@ -2,7 +2,7 @@
 
 | Version | Milestone | Scope | Status |
 |---|---|---|---|
-| 0.1.0 | Compute sovereignty | Discovery (mock + NVML), policies, verified identities, simulated quotes, leases, metering, mock payments, audit | ✅ released |
+| 0.1.0 | Compute sovereignty | Discovery (mock + NVML), policies, verified identities, simulated quotes, leases, metering, mock payments, audit | ✅ released (0.1.1 security update) |
 | 0.2.0 | Local observability | Daemon on an authenticated local socket, live telemetry sampling, process attribution, CPU/RAM backend, monotonic metering | next |
 | 0.3.0 | Consumer interface | Browser extension (Native Messaging), desktop dashboard | planned |
 | 0.4.0 | Compute commerce | Optional real payment adapters (bring your own account; OS credential storage) | planned |

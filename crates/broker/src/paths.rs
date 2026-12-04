@@ -73,11 +73,22 @@ fn restrict_dir(_p: &Path) -> io::Result<()> {
 }
 
 /// Atomically write a file readable only by the owner (0600 on Unix).
+///
+/// The temporary file has a unique random name and is created exclusively
+/// (`create_new`), so concurrent writers cannot clobber each other's temp
+/// file and a pre-existing file or symlink at that name is never followed.
 pub fn write_private(path: &Path, contents: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        compute_toll_core::ids::new_id("w")
+    ));
+    let result = (|| {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -86,8 +97,12 @@ pub fn write_private(path: &Path, contents: &str) -> io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    result
 }
 
 /// Restrict an existing file to the owner (used for the SQLite database).

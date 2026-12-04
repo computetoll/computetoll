@@ -13,7 +13,7 @@ Compute Toll is local-first. In v0.1:
   unrelated processes.
 - **Process attribution:** `devices` shows the PIDs and GPU memory that NVML attributes to each device. This
   is displayed only; it is not stored in the audit log.
-- **Retention:** `audit.retention_days` (default 365). `compute-toll audit prune` deletes older events and
+- **Retention:** `audit.retention_days` (default 365, minimum 1). `compute-toll audit prune` deletes older events and
   finished leases.
 - **File permissions:** config, trust store and database are created owner-only (0600; directories 0700) on Unix.
 

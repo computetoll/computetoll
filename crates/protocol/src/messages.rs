@@ -17,6 +17,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Requests may not claim to be valid for longer than this.
 pub const MAX_REQUEST_LIFETIME_SECS: i64 = 3600;
 pub const MAX_PURPOSE_LEN: usize = 200;
+pub const MAX_CLAIMED_CATEGORY_LEN: usize = 64;
+/// Largest request document a client may submit.
+pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 pub const MAX_QUANTITY: u32 = 64;
 pub const MAX_DURATION_SECS: u64 = 30 * 24 * 3600;
 
@@ -120,8 +123,22 @@ impl ComputeRequest {
         if secs == 0 || secs > MAX_DURATION_SECS {
             return Err(invalid("duration", "must be between 1s and 30d"));
         }
+        if let Some(c) = &self.requester.claimed_category {
+            let ok = !c.is_empty()
+                && c.len() <= MAX_CLAIMED_CATEGORY_LEN
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'));
+            if !ok {
+                return Err(invalid(
+                    "requester.claimed_category",
+                    format!("1-{MAX_CLAIMED_CATEGORY_LEN} characters from [A-Za-z0-9_.:-]"),
+                ));
+            }
+        }
         if let Some(p) = &self.purpose {
-            if p.len() > MAX_PURPOSE_LEN || p.chars().any(char::is_control) {
+            if p.len() > MAX_PURPOSE_LEN
+                || p.chars().any(|c| c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+            {
                 return Err(invalid(
                     "purpose",
                     format!("at most {MAX_PURPOSE_LEN} printable characters"),
