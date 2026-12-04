@@ -1,0 +1,3 @@
+# Keep LF everywhere so embedded files (include_str!) are identical on every platform.
+* text=auto eol=lf
+*.png binary
