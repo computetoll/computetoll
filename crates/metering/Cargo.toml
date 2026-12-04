@@ -1,0 +1,20 @@
+[package]
+name = "compute-toll-metering"
+description = "Pricing and metering for Compute Toll: reserved wall-clock billing in integer minor units."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+compute-toll-core.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "compute-toll-hardware"
+description = "Hardware discovery and telemetry for Compute Toll (mock and NVIDIA NVML backends)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["nvml"]
+# NVML is loaded dynamically at runtime (libnvidia-ml); the CUDA Toolkit is not required.
+nvml = ["dep:nvml-wrapper"]
+
+[dependencies]
+compute-toll-core.workspace = true
+jiff.workspace = true
+nvml-wrapper = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

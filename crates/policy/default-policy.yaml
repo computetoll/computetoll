@@ -1,0 +1,40 @@
+# Compute Toll policy. Your hardware. Your rules. Your rate.
+#
+# Defaults are conservative: sharing and monetisation are disabled, unknown
+# requesters are denied, and only identities you add to your local trust store
+# (`compute-toll identities add`) are treated as verified.
+#
+# Prices are quoted strings ("5.00"), never floating-point numbers.
+version: 1
+sharing:
+  enabled: false
+  default_decision: deny
+  require_verified_identity: true
+resources:
+  gpu:
+    enabled: true
+    idle_only: true
+    max_utilization_percent: 40
+    max_temperature_celsius: 75
+    max_concurrent_leases: 1
+    max_lease_duration: 8h
+pricing:
+  enabled: false
+  currency: USD
+  gpu_hour: "5.00"
+  minimum_charge: "0.50"
+quotes:
+  ttl: 15m
+rules:
+  - name: academic-research
+    requester_category: verified_academic
+    decision: allow
+    rate: "0.00"
+  - name: commercial-ai
+    requester_category: verified_commercial
+    decision: require_payment
+  - name: community
+    requester_category: verified_community
+    decision: require_approval
+  - name: unknown
+    decision: deny

@@ -1,0 +1,23 @@
+# No money involved: friends you trust get free access when the GPU is idle.
+version: 1
+sharing:
+  enabled: true
+  default_decision: deny
+  require_verified_identity: true
+resources:
+  gpu:
+    enabled: true
+    idle_only: true
+    max_utilization_percent: 10
+    max_concurrent_leases: 1
+    max_lease_duration: 4h
+pricing:
+  enabled: false
+  currency: EUR
+  gpu_hour: "0.00"
+rules:
+  - name: friends
+    requester_category: friend
+    decision: allow
+  - name: everyone-else
+    decision: deny

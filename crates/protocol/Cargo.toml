@@ -1,0 +1,22 @@
+[package]
+name = "compute-toll-protocol"
+description = "Versioned, transport-independent authorization protocol and lease state machine for Compute Toll."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+compute-toll-core.workspace = true
+compute-toll-metering.workspace = true
+jiff.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

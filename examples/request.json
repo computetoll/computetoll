@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "id": "req_example_1",
+  "requester": { "id": "acme-ai", "claimed_category": "verified_commercial" },
+  "resource": "gpu",
+  "quantity": 1,
+  "duration": "45m",
+  "purpose": "fine-tuning",
+  "max_budget": { "amount": "10.00", "currency": "USD" },
+  "nonce": "replace-with-a-unique-random-nonce",
+  "expires_at": "2026-12-03T20:00:00Z"
+}
