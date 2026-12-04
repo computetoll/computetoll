@@ -17,6 +17,9 @@ pub enum ErrorCode {
     RequestExpired,
     QuoteExpired,
     CapacityExhausted,
+    /// The current policy no longer permits this step (e.g. approval now
+    /// required, outside the schedule, device busy).
+    PolicyRefused,
     PaymentDeclined,
     PaymentsDisabled,
     Hardware,
@@ -39,6 +42,7 @@ impl ErrorCode {
             ErrorCode::RequestExpired => "REQUEST_EXPIRED",
             ErrorCode::QuoteExpired => "QUOTE_EXPIRED",
             ErrorCode::CapacityExhausted => "CAPACITY_EXHAUSTED",
+            ErrorCode::PolicyRefused => "POLICY_REFUSED",
             ErrorCode::PaymentDeclined => "PAYMENT_DECLINED",
             ErrorCode::PaymentsDisabled => "PAYMENTS_DISABLED",
             ErrorCode::Hardware => "HARDWARE",
@@ -58,7 +62,7 @@ impl ErrorCode {
             ErrorCode::InvalidTransition | ErrorCode::Conflict => 6,
             ErrorCode::Replay | ErrorCode::RequestExpired | ErrorCode::QuoteExpired => 7,
             ErrorCode::InvalidRequest => 8,
-            ErrorCode::CapacityExhausted => 9,
+            ErrorCode::CapacityExhausted | ErrorCode::PolicyRefused => 9,
             ErrorCode::PaymentDeclined | ErrorCode::PaymentsDisabled => 10,
             ErrorCode::Hardware => 11,
         }

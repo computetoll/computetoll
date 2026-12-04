@@ -29,16 +29,16 @@ discovery → request → identity verification → policy → quote (offer) →
 | `version` | Must be `1`. |
 | `id` | 1–128 chars `[A-Za-z0-9_-]`. Idempotency key: the same id with the same body returns the original result; the same id with a different body is rejected with `CONFLICT`. |
 | `requester.id` | 1–128 chars `[A-Za-z0-9._:@-]`. Verified only if present in the owner's trust store. |
-| `requester.claimed_category` | Recorded for audit. **Never used for decisions.** |
+| `requester.claimed_category` | Optional, 1–64 chars `[A-Za-z0-9_.:-]`. Recorded for audit. **Never used for decisions.** |
 | `resource` | `gpu` (the only leasable resource in v0.1). |
 | `quantity` | 1–64 whole devices. |
 | `duration` | `1s`–`30d`. |
-| `purpose` | Optional, ≤ 200 printable chars. Self-declared and unverified. |
+| `purpose` | Optional, ≤ 200 chars; control and bidirectional-override characters are rejected. Self-declared and unverified. |
 | `max_budget` | Optional. A quote with a higher `max_charge` is denied. |
 | `nonce` | 16–128 chars. A nonce that was already used is rejected with `REPLAY`. |
 | `expires_at` | Must be in the future, and no more than 1 hour ahead. |
 
-Unknown fields are rejected.
+Unknown fields are rejected. Request documents larger than 64 KiB are refused.
 
 ## Offer (quote)
 
@@ -86,7 +86,9 @@ authorized ─► active | revoked | expired
 active ─► completed | revoked | failed
 ```
 
-Terminal: `denied`, `completed`, `revoked`, `expired`, `failed`. An approval request expires after 24h. A
+Terminal: `denied`, `completed`, `revoked`, `expired`, `failed`. `accept` re-evaluates the current policy (and
+refuses if it now denies or now requires an approval the lease never got); `start` re-evaluates it again for the
+actual interval on the lease's own devices. An approval request expires after 24h. A
 quote expires after `quotes.ttl`. An authorised lease that is not started within `quotes.ttl` expires. An
 active lease completes automatically when its reserved duration ends.
 
@@ -99,7 +101,7 @@ particular payment system.
 ## Error codes
 
 `NOT_INITIALIZED`, `INVALID_CONFIG`, `INVALID_POLICY`, `INVALID_REQUEST`, `NOT_FOUND`, `INVALID_TRANSITION`,
-`CONFLICT`, `REPLAY`, `REQUEST_EXPIRED`, `QUOTE_EXPIRED`, `CAPACITY_EXHAUSTED`, `PAYMENT_DECLINED`,
+`CONFLICT`, `REPLAY`, `REQUEST_EXPIRED`, `QUOTE_EXPIRED`, `CAPACITY_EXHAUSTED`, `POLICY_REFUSED`, `PAYMENT_DECLINED`,
 `PAYMENTS_DISABLED`, `HARDWARE`, `STORAGE`, `IO`, `INTERNAL`.
 
 Decision reason codes include `SHARING_DISABLED`, `IDENTITY_UNVERIFIED`, `RULE_MATCHED`, `NO_MATCHING_RULE`,

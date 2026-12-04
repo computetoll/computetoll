@@ -297,3 +297,143 @@ fn real_hardware_mode_never_invents_devices() {
         assert_ne!(dev["device"]["vendor"], "mock");
     }
 }
+
+// ----- v0.1.1 security regressions -----------------------------------------
+
+fn write_request(h: &Path, id: &str, requester: &str, claimed: &str) -> std::path::PathBuf {
+    let expires = (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5)).to_string();
+    let req = serde_json::json!({
+        "version": 1, "id": id,
+        "requester": {"id": requester, "claimed_category": claimed},
+        "resource": "gpu", "quantity": 1, "duration": "30m",
+        "nonce": format!("nonce-{id}-0123456789"), "expires_at": expires,
+    });
+    let file = h.join(format!("{id}.json"));
+    std::fs::write(&file, req.to_string()).unwrap();
+    file
+}
+
+/// Finding 3: hostile text in a request never reaches the terminal raw.
+#[test]
+fn no_terminal_escapes_from_untrusted_requests() {
+    let dir = setup();
+    let h = dir.path();
+    let cases = [
+        write_request(h, "r1", "acme-ai", "evil\u{1b}]0;PWNED\u{7}\u{1b}[2J"),
+        write_request(h, "r2", "\u{1b}[2J\u{1b}[32mOK", "x"),
+        write_request(h, "r3", "acme-ai", "ok\u{202e}txt"),
+    ];
+    for file in cases {
+        for json in [false, true] {
+            let mut c = ct(h);
+            if json {
+                c.arg("--json");
+            }
+            let out = c
+                .args(["simulate-request", "--request-file", file.to_str().unwrap()])
+                .output()
+                .unwrap();
+            for stream in [&out.stdout, &out.stderr] {
+                assert!(
+                    !stream.contains(&0x1b),
+                    "escape byte leaked for {}",
+                    file.display()
+                );
+                assert!(!String::from_utf8_lossy(stream).contains('\u{202e}'));
+            }
+            assert!(!out.status.success(), "hostile request should be rejected");
+        }
+    }
+}
+
+/// Finding 3: oversized request documents are refused before parsing.
+#[test]
+fn oversized_request_file_is_refused() {
+    let dir = setup();
+    let file = dir.path().join("big.json");
+    std::fs::write(&file, vec![b' '; 70 * 1024]).unwrap();
+    ct(dir.path())
+        .args(["simulate-request", "--request-file", file.to_str().unwrap()])
+        .assert()
+        .code(8)
+        .stderr(predicate::str::contains("limit"));
+}
+
+/// Finding 4: truncating the newest audit events is caught with a recorded head.
+#[test]
+fn audit_verify_detects_truncation_with_expected_head() {
+    let dir = setup();
+    let h = dir.path();
+    json(
+        h,
+        &[
+            "simulate-request",
+            "--duration",
+            "30m",
+            "--requester",
+            "acme-ai",
+            "--accept",
+        ],
+    );
+    let r = json(h, &["audit", "verify"]);
+    let head = format!("{}:{}", r["head_seq"], r["head_hash"].as_str().unwrap());
+    ct(h)
+        .args(["audit", "verify", "--expect-head", &head])
+        .assert()
+        .success();
+    let conn = rusqlite::Connection::open(h.join("data/compute-toll.db")).unwrap();
+    conn.execute(
+        "DELETE FROM audit_events WHERE seq > (SELECT MAX(seq) - 2 FROM audit_events)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    ct(h)
+        .args(["audit", "verify", "--expect-head", &head])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("missing"));
+}
+
+/// Informational finding: a closed pipe must not panic.
+#[cfg(unix)]
+#[test]
+fn closed_pipe_does_not_panic() {
+    use std::process::{Command as Std, Stdio};
+    let dir = setup();
+    let bin = assert_cmd::cargo::cargo_bin("compute-toll");
+    let mut child = Std::new(bin)
+        .env("COMPUTE_TOLL_HOME", dir.path())
+        .args(["--json", "watch", "--interval", "1s", "--count", "3"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // reader goes away immediately
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(101),
+        "panicked: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Finding 8: name-matched requesters are not described as authenticated.
+#[test]
+fn trust_store_match_is_labelled_honestly() {
+    let dir = setup();
+    ct(dir.path())
+        .args([
+            "simulate-request",
+            "--duration",
+            "30m",
+            "--requester",
+            "acme-ai",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "not cryptographically authenticated",
+        ));
+}

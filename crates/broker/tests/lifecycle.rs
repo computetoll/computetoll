@@ -339,7 +339,7 @@ fn removing_trust_blocks_acceptance() {
     f.broker.remove_identity(&rid("acme-ai")).unwrap();
     assert_eq!(
         f.broker.accept(&r.id).unwrap_err().code(),
-        ErrorCode::CapacityExhausted
+        ErrorCode::PolicyRefused
     );
 }
 
@@ -373,7 +373,7 @@ fn audit_trail_persists_and_verifies() {
     ] {
         assert!(kinds.contains(&k), "missing {k} in {kinds:?}");
     }
-    assert!(broker.verify_audit().unwrap().ok);
+    assert!(broker.verify_audit(None).unwrap().ok);
     // No request payload beyond the declared fields is stored.
     let json = serde_json::to_string(&events).unwrap();
     assert!(!json.contains("prompt"));
@@ -452,4 +452,223 @@ fn not_initialized_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let err = Broker::open(Paths::under(dir.path())).err().unwrap();
     assert_eq!(err.code(), ErrorCode::NotInitialized);
+}
+
+// ----- v0.1.1 security regressions -----------------------------------------
+
+fn reopen(f: &mut Fixture) {
+    f.broker = Broker::open_with_clock(f.paths.clone(), f.clock.clone()).unwrap();
+}
+
+/// Finding 5: switching payment adapters with a paid lease outstanding must
+/// not lock the owner out; settlement uses the adapter that authorised it.
+#[test]
+fn adapter_switch_does_not_block_revocation_or_other_commands() {
+    let mut f = fixture();
+    // A paid quote that will expire after the switch, and a paid active lease.
+    let quoted = submit(&mut f, "acme-ai", 30 * MIN);
+    let active = submit(&mut f, "acme-ai", 30 * MIN);
+    f.broker.accept(&active.id).unwrap();
+    f.broker.start(&active.id).unwrap();
+    reopen_with_settings(&mut f, "adapter: mock", "adapter: none");
+    f.broker.status().unwrap();
+    let r = f.broker.revoke(&active.id, None, Some(10 * MIN)).unwrap();
+    assert_eq!(r.state, LeaseState::Revoked);
+    assert_eq!(r.payment.unwrap().status, "captured");
+    f.clock.advance(60 * MIN);
+    f.broker.leases(None, 10).unwrap();
+    assert_eq!(
+        f.broker.lease(&quoted.id).unwrap().state,
+        LeaseState::Expired
+    );
+    assert!(f.broker.status().unwrap().warnings.is_empty());
+}
+
+/// Finding 5: one unreadable lease record is quarantined instead of making
+/// every command fail.
+#[test]
+fn corrupt_lease_is_quarantined_not_blocking() {
+    let mut f = fixture();
+    let a = submit(&mut f, "acme-ai", 30 * MIN);
+    let b = submit(&mut f, "lab.example.edu", 30 * MIN);
+    let conn = rusqlite_open(&f.paths);
+    conn.execute(
+        "UPDATE leases SET record = '{broken' WHERE id = ?1",
+        [&a.id],
+    )
+    .unwrap();
+    drop(conn);
+    // Commands keep working; the broken lease is reported.
+    let s = f.broker.status().unwrap();
+    assert!(
+        s.warnings.iter().any(|w| w.contains(&a.id)),
+        "{:?}",
+        s.warnings
+    );
+    assert_eq!(
+        f.broker.accept(&b.id).unwrap().state,
+        LeaseState::Authorized
+    );
+    assert!(f.broker.revoke(&b.id, None, None).is_ok());
+}
+
+fn rusqlite_open(paths: &Paths) -> rusqlite::Connection {
+    rusqlite::Connection::open(paths.database_file()).unwrap()
+}
+
+/// Finding 6: a quote issued before a rule changed to require approval cannot
+/// be accepted without that approval.
+#[test]
+fn accept_requires_approval_added_after_quote() {
+    let mut f = fixture();
+    let r = submit(&mut f, "lab.example.edu", 30 * MIN);
+    assert_eq!(r.state, LeaseState::Quoted);
+    f.broker
+        .set_policy("rules.academic-research.decision", "require_approval")
+        .unwrap();
+    let err = f.broker.accept(&r.id).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PolicyRefused, "{err}");
+    assert_eq!(f.broker.lease(&r.id).unwrap().state, LeaseState::Quoted);
+}
+
+/// Finding 6: accepting early must not let a lease start inside time the
+/// owner reserved.
+#[test]
+fn start_rechecks_schedule() {
+    let mut f = fixture();
+    let file = f.paths.policy_file();
+    let text = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("  ttl: 15m", "  ttl: 2h");
+    let text = text.replace(
+        "    max_lease_duration: 8h",
+        "    max_lease_duration: 8h\n    schedule:\n      timezone: utc\n      reserved:\n        - { days: [wed], start: \"13:00\", end: \"15:00\" }",
+    );
+    std::fs::write(&file, text).unwrap();
+    reopen(&mut f);
+    // 12:00 UTC Wednesday: a 30m lease is fine now.
+    let r = submit(&mut f, "acme-ai", 30 * MIN);
+    assert_eq!(r.state, LeaseState::Quoted, "{:?}", r.decision);
+    f.broker.accept(&r.id).unwrap();
+    // 13:30: inside the reserved window.
+    f.clock.advance(90 * MIN);
+    let err = f.broker.start(&r.id).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PolicyRefused, "{err}");
+    assert_eq!(f.broker.lease(&r.id).unwrap().state, LeaseState::Authorized);
+}
+
+/// Finding 6: a device that became busy since acceptance blocks start.
+#[test]
+fn start_rechecks_idle_state() {
+    let mut f = fixture();
+    let r = submit(&mut f, "acme-ai", 30 * MIN);
+    f.broker.accept(&r.id).unwrap();
+    reopen_with_settings(&mut f, "utilization_percent: 3", "utilization_percent: 95");
+    assert_eq!(
+        f.broker.start(&r.id).unwrap_err().code(),
+        ErrorCode::PolicyRefused
+    );
+}
+
+/// Finding 7: retention below one day would let replays through after prune.
+#[test]
+fn retention_below_one_day_is_rejected() {
+    let mut f = fixture();
+    let file = f.paths.settings_file();
+    let s = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("retention_days: 365", "retention_days: 0");
+    std::fs::write(&file, s).unwrap();
+    let err = Broker::open_with_clock(f.paths.clone(), f.clock.clone())
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), ErrorCode::InvalidConfig);
+    f.paths = f.paths.clone();
+}
+
+/// Finding 4: editing a receipt in the database is detected by verify.
+#[test]
+fn receipt_tampering_is_detected() {
+    let mut f = fixture();
+    let r = submit(&mut f, "acme-ai", 60 * MIN);
+    f.broker.accept(&r.id).unwrap();
+    f.broker.start(&r.id).unwrap();
+    f.broker.complete(&r.id, Some(30 * MIN)).unwrap();
+    let ok = f.broker.verify_audit(None).unwrap();
+    assert!(ok.ok, "{ok:?}");
+    assert!(ok.leases_checked >= 1);
+    let conn = rusqlite_open(&f.paths);
+    let rec: String = conn
+        .query_row("SELECT record FROM leases WHERE id = ?1", [&r.id], |x| {
+            x.get(0)
+        })
+        .unwrap();
+    let tampered = rec.replace("\"minor_units\":250", "\"minor_units\":9999");
+    assert_ne!(rec, tampered);
+    conn.execute(
+        "UPDATE leases SET record = ?1 WHERE id = ?2",
+        [&tampered, &r.id],
+    )
+    .unwrap();
+    drop(conn);
+    let bad = f.broker.verify_audit(None).unwrap();
+    assert!(!bad.ok);
+}
+
+/// Finding 11: concurrent trust-store edits from two processes are not lost.
+#[test]
+fn concurrent_trust_edits_are_not_lost() {
+    let mut f = fixture();
+    let mut other = Broker::open_with_clock(f.paths.clone(), f.clock.clone()).unwrap();
+    f.broker
+        .add_identity(
+            rid("first"),
+            Category::new("verified_academic").unwrap(),
+            None,
+        )
+        .unwrap();
+    other
+        .add_identity(
+            rid("second"),
+            Category::new("verified_academic").unwrap(),
+            None,
+        )
+        .unwrap();
+    reopen(&mut f);
+    let ids: Vec<String> = f
+        .broker
+        .trust()
+        .identities
+        .iter()
+        .map(|t| t.id.to_string())
+        .collect();
+    assert!(
+        ids.contains(&"first".to_string()) && ids.contains(&"second".to_string()),
+        "{ids:?}"
+    );
+}
+
+/// Finding 12: events are stamped with write time; a back-dated completion
+/// records its effective end in the event data instead.
+#[test]
+fn audit_timestamps_are_write_time() {
+    let mut f = fixture();
+    let r = submit(&mut f, "acme-ai", 30 * MIN);
+    f.broker.accept(&r.id).unwrap();
+    f.broker.start(&r.id).unwrap();
+    f.clock.advance(3 * 60 * MIN);
+    f.broker.lease(&r.id).unwrap();
+    let events = f
+        .broker
+        .audit_events(&EventFilter {
+            lease_id: Some(r.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let ts: Vec<&str> = events.iter().map(|e| e.ts.as_str()).collect();
+    let mut sorted = ts.clone();
+    sorted.sort();
+    assert_eq!(ts, sorted, "event timestamps must be non-decreasing");
+    let done = events.iter().find(|e| e.kind == "lease_completed").unwrap();
+    assert!(done.data.get("ended_at").is_some());
 }

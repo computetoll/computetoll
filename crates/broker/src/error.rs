@@ -34,6 +34,8 @@ pub enum BrokerError {
     QuoteExpired { lease: String, at: Timestamp },
     #[error("cannot authorise: {0}")]
     Capacity(String),
+    #[error("refused by current policy: {0}")]
+    PolicyRefused(String),
     #[error("{0}")]
     Payment(PaymentError),
     #[error("{0}")]
@@ -60,6 +62,7 @@ impl BrokerError {
             }
             BrokerError::QuoteExpired { .. } => ErrorCode::QuoteExpired,
             BrokerError::Capacity(_) => ErrorCode::CapacityExhausted,
+            BrokerError::PolicyRefused(_) => ErrorCode::PolicyRefused,
             BrokerError::Payment(PaymentError::Disabled) => ErrorCode::PaymentsDisabled,
             BrokerError::Payment(_) => ErrorCode::PaymentDeclined,
             BrokerError::Store(StoreError::Conflict) => ErrorCode::Conflict,

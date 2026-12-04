@@ -57,6 +57,20 @@ mod tests {
         assert!(d.validate(now).is_err());
     }
 
+    /// Regression (v0.1.1): claimed categories are bounded and printable.
+    #[test]
+    fn rejects_hostile_claimed_category() {
+        let (mut r, now) = req();
+        r.requester.claimed_category = Some("evil\u{1b}[2J".into());
+        assert!(r.validate(now).is_err());
+        r.requester.claimed_category = Some("a".repeat(65));
+        assert!(r.validate(now).is_err());
+        r.requester.claimed_category = Some("verified_academic".into());
+        assert!(r.validate(now).is_ok());
+        r.purpose = Some("ok\u{202e}gnp.exe".into());
+        assert!(r.validate(now).is_err());
+    }
+
     #[test]
     fn hash_is_stable_and_sensitive() {
         let (r, _) = req();

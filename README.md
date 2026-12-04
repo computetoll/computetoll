@@ -93,12 +93,15 @@ compute-toll quote --duration 30m --requester acme-ai   # also preview the polic
 - **Policy** (`compute-toll.yaml`): versioned and validated, default deny. Contradictory policies are
   rejected, for example a priced `allow` rule, a zero-rate `require_payment` rule or an unreachable rule.
   See [`examples/policies/`](examples/policies) and [docs/policy.md](docs/policy.md).
-- **Identity**: a request *claims* an identity. It is treated as verified only if you listed it in
-  `identities.yaml` (`compute-toll identities add`). A self-asserted category is recorded but never used.
+- **Identity**: a request *claims* an identity. It gets a category only if you listed that id in `identities.yaml`
+  (`compute-toll identities add`). In v0.1 this is a name match, not cryptographic authentication. A
+  self-asserted category is recorded but never used.
 - **Lease lifecycle**: `requested → quoted | awaiting_approval | denied → awaiting_payment → authorized → active
   → completed | revoked`, plus `expired` and `failed`. Authorisation reserves capacity; it does not execute anything.
 - **Audit**: every request, decision, quote, payment step, transition and policy change is recorded in SQLite
-  with a SHA-256 hash chain. No prompts, model data, documents or unrelated process data are stored.
+  with a SHA-256 hash chain that also covers lease records and receipts. `audit verify` prints a head hash; keep
+  it somewhere else to detect truncation later. No prompts, model data, documents or unrelated process data are
+  stored.
 
 ## Commands
 

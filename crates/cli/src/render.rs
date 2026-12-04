@@ -101,6 +101,9 @@ pub fn status(s: &StatusReport) {
     for w in &s.policy_warnings {
         println!("  warning        {w}");
     }
+    for w in &s.warnings {
+        println!("  attention      {w}");
+    }
 }
 
 fn metric_pct(m: &Metric<u8>) -> String {
@@ -282,7 +285,7 @@ pub fn quote(q: &QuotePreview) {
 fn identity_line(id: &compute_toll_core::ResolvedIdentity) -> String {
     match &id.verification {
         VerificationStatus::Verified { .. } => format!(
-            "{} (verified via owner trust store; category {})",
+            "{} (listed in your trust store as {}; name match only, not cryptographically authenticated)",
             id.requester_id,
             id.verified_category()
                 .map(|c| c.to_string())

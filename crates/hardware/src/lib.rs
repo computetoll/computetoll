@@ -7,7 +7,7 @@
 
 pub mod metric;
 pub mod mock;
-#[cfg(feature = "nvml")]
+#[cfg(all(feature = "nvml", any(target_os = "linux", windows)))]
 pub mod nvml;
 
 pub use metric::{Metric, Unavailable};
@@ -138,7 +138,7 @@ impl Hardware {
 
         let want_nvml = matches!(selection, BackendSelection::Auto | BackendSelection::Nvml);
         if want_nvml {
-            #[cfg(feature = "nvml")]
+            #[cfg(all(feature = "nvml", any(target_os = "linux", windows)))]
             match nvml::NvmlBackend::init() {
                 Ok(b) => {
                     backends.push(Box::new(b));
@@ -146,11 +146,17 @@ impl Hardware {
                 }
                 Err(e) => statuses.push(status("nvml", BackendState::Unavailable, e.to_string())),
             }
-            #[cfg(not(feature = "nvml"))]
+            #[cfg(all(not(feature = "nvml"), any(target_os = "linux", windows)))]
             statuses.push(status(
                 "nvml",
                 BackendState::NotCompiled,
                 "built without the `nvml` feature",
+            ));
+            #[cfg(not(any(target_os = "linux", windows)))]
+            statuses.push(status(
+                "nvml",
+                BackendState::NotCompiled,
+                "NVML is not available on this platform",
             ));
         } else {
             statuses.push(status("nvml", BackendState::Disabled, "not selected"));
@@ -253,6 +259,34 @@ mod tests {
         let json = serde_json::to_value(&t.utilization_percent).unwrap();
         assert_eq!(json["status"], "unavailable");
         assert!(json.get("value").is_none());
+    }
+
+    /// Regression (v0.1.1): NVML must never be loaded on platforms without it,
+    /// because a bare-name dlopen could pick up a planted `nvml.dll`.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    #[test]
+    fn nvml_is_never_loaded_on_unsupported_platforms() {
+        let hw = Hardware::open(BackendSelection::Nvml, &MockConfig::default());
+        let nvml = hw.statuses().iter().find(|s| s.name == "nvml").unwrap();
+        assert_eq!(nvml.state, BackendState::NotCompiled);
+        assert!(!hw.has_active_backend());
+    }
+
+    /// Regression (v0.1.1): absurd mock values must not overflow or panic.
+    #[test]
+    fn huge_mock_values_do_not_overflow() {
+        let cfg = MockConfig {
+            devices: vec![MockDevice {
+                memory_total_mib: Some(u64::MAX),
+                power_watts: Some(u32::MAX),
+                ..Default::default()
+            }],
+        };
+        let hw = Hardware::open(BackendSelection::Mock, &cfg);
+        let (devices, _) = hw.devices();
+        assert!(devices[0].memory_total_bytes.value().is_none());
+        let t = hw.telemetry(&devices[0]).unwrap();
+        assert!(t.power_milliwatts.value().is_none());
     }
 
     #[test]

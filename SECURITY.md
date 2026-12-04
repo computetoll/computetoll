@@ -29,8 +29,22 @@ Claims that contradict these limits, in code, output or docs, are bugs. Please r
 
 - `Cargo.lock` is committed; CI builds with `--locked`.
 - `cargo deny` checks RustSec advisories, licences, duplicate crates and sources on every push.
-- GitHub Actions are pinned to full commit SHAs, and workflows request minimal permissions.
-- Each release attaches a CycloneDX SBOM and SHA-256 checksums for its binaries.
-- **Release signing is not yet implemented.** The plan is keyless Sigstore signing (or minisign) of release
-  artifacts once the project has a stable release identity. Until then, verify checksums against the release
-  page and build from source if you need stronger assurance.
+- GitHub Actions are pinned to full commit SHAs. Release build jobs run with read-only tokens; only a small
+  publish job, which runs no third-party build code, can write release assets. Tools are pinned to exact versions.
+- Each release attaches a CycloneDX SBOM, per-file `.sha256` files and a `SHA256SUMS` manifest.
+- When the repository is public, releases carry Sigstore-signed build-provenance attestations
+  (`gh attestation verify <file> --repo computetoll/computetoll`). Artifacts are not otherwise signed yet.
+
+## Advisories
+
+| Version | Issue | Fixed in |
+|---|---|---|
+| ≤ 0.1.0 | **High:** on macOS and Windows, `nvml.dll` was loaded by bare name, so a library planted in the working (or, on Windows, application) directory could execute as the user. | 0.1.1 |
+| ≤ 0.1.0 | Medium: terminal escape injection through untrusted request text; unbounded `claimed_category`. | 0.1.1 |
+| ≤ 0.1.0 | Medium: audit verification missed truncation of the newest events and edits to lease records/receipts. | 0.1.1 |
+| ≤ 0.1.0 | Medium: one unprocessable lease (e.g. after changing the payment adapter) blocked all lease commands, including revoke. | 0.1.1 |
+| ≤ 0.1.0 | Medium: accept/start did not re-check approval, schedule and idle gates added or violated after quoting. | 0.1.1 |
+| ≤ 0.1.0 | Medium: the release workflow exposed a write token to jobs that ran unpinned third-party code. | 0.1.1 |
+| ≤ 0.1.0 | Low: replay after pruning with zero retention; unstable NVML device ids; mock overflow; lost concurrent trust-store edits; prune order; "verified" wording. | 0.1.1 |
+
+Upgrade to 0.1.1. Existing databases are migrated automatically.

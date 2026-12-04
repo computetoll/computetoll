@@ -4,8 +4,59 @@
 //! Nothing is sent over the network, no workload is executed, and in v0.1 all
 //! payments are simulated.
 
+/// All human-readable output goes through these macros (they shadow the std
+/// ones for every module below): untrusted text is sanitised for the terminal,
+/// and a closed pipe (`compute-toll … | head`) ends output instead of panicking.
+macro_rules! println {
+    () => { $crate::write_human("\n") };
+    ($($arg:tt)*) => { $crate::write_human(&format!("{}\n", format!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::write_human(&format!($($arg)*)) };
+}
+
 mod doctor;
 mod render;
+
+static STDOUT_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn write_stdout(s: &str) {
+    use std::io::Write;
+    if std::io::stdout().lock().write_all(s.as_bytes()).is_err() {
+        STDOUT_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn write_human(s: &str) {
+    write_stdout(&compute_toll_core::text::sanitize_for_terminal(s));
+}
+
+/// JSON output: serde_json already escapes C0 controls; also escape C1 and
+/// bidi characters (as valid JSON `\uXXXX` escapes) so raw JSON is terminal-safe.
+pub fn write_json(v: &impl Serialize, pretty: bool) {
+    let text = if pretty {
+        serde_json::to_string_pretty(v)
+    } else {
+        serde_json::to_string(v)
+    }
+    .unwrap_or_else(|_| "null".into());
+    let mut out = String::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        let risky = (c.is_control() && c != '\n')
+            || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if risky {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    write_stdout(&out);
+}
+
+pub fn stdout_closed() -> bool {
+    STDOUT_CLOSED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 use clap::{Args, Parser, Subcommand};
 use compute_toll_audit::EventFilter;
@@ -195,8 +246,13 @@ enum AuditCmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
-    /// Recompute the audit hash chain.
-    Verify,
+    /// Recompute the audit hash chain and check lease records against it.
+    Verify {
+        /// A head printed by an earlier `audit verify` (SEQ:HASH), kept
+        /// somewhere other than this machine. Detects truncation and rewrites.
+        #[arg(long, value_name = "SEQ:HASH")]
+        expect_head: Option<String>,
+    },
     /// Delete events and finished leases older than audit.retention_days.
     Prune,
 }
@@ -245,10 +301,7 @@ impl Out {
     /// Print `value` as JSON, or run `human` to print text.
     pub fn emit<T: Serialize>(&self, value: &T, human: impl FnOnce()) {
         if self.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into())
-            );
+            write_json(value, true);
         } else {
             human();
         }
@@ -271,9 +324,14 @@ fn main() -> ExitCode {
         Err(e) => {
             if out.json {
                 let v = serde_json::json!({"error": {"code": e.code, "message": e.message}});
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                write_json(&v, true);
             } else {
-                eprintln!("error[{}]: {}", e.code, e.message);
+                // Error messages may quote untrusted input.
+                eprintln!(
+                    "error[{}]: {}",
+                    e.code,
+                    compute_toll_core::text::sanitize_for_terminal(&e.message)
+                );
             }
             ExitCode::from(u8::try_from(e.code.exit_code()).unwrap_or(1))
         }
@@ -345,12 +403,12 @@ fn run_with_broker(cmd: Command, b: &mut Broker, out: &Out) -> CliResult {
             loop {
                 let (reports, _) = b.devices();
                 if out.json {
-                    println!("{}", serde_json::to_string(&reports).unwrap_or_default());
+                    write_json(&reports, false);
                 } else {
                     render::watch_line(&reports);
                 }
                 n += 1;
-                if count.is_some_and(|c| n >= c) {
+                if stdout_closed() || count.is_some_and(|c| n >= c) {
                     break;
                 }
                 std::thread::sleep(interval);
@@ -433,16 +491,46 @@ fn run_with_broker(cmd: Command, b: &mut Broker, out: &Out) -> CliResult {
             })?;
             out.emit(&events, || render::audit(&events));
         }
-        Command::Audit(AuditCmd::Verify) => {
-            let r = b.verify_audit()?;
+        Command::Audit(AuditCmd::Verify { expect_head }) => {
+            let head = match &expect_head {
+                Some(h) => {
+                    let (seq, hash) = h
+                        .split_once(':')
+                        .and_then(|(s, h)| Some((s.parse::<i64>().ok()?, h)))
+                        .filter(|(_, h)| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                        .ok_or_else(|| {
+                            CliError::new(
+                                ErrorCode::InvalidRequest,
+                                "--expect-head must be SEQ:HASH (64 hex chars)",
+                            )
+                        })?;
+                    Some((seq, hash))
+                }
+                None => None,
+            };
+            let r = b.verify_audit(head)?;
             out.emit(&r, || {
                 println!("{} ({} events checked)", r.detail, r.events);
-                println!("Note: the hash chain is tamper-evident, not tamper-proof.");
+                println!(
+                    "Lease records checked against the chain: {}{}",
+                    r.leases_checked,
+                    if r.leases_uncovered > 0 {
+                        format!(" ({} older leases predate record hashing and are not covered)", r.leases_uncovered)
+                    } else {
+                        String::new()
+                    }
+                );
+                if let (Some(s), Some(h)) = (r.head_seq, &r.head_hash) {
+                    println!("Head: {s}:{h}");
+                    println!("Record the head somewhere off this machine; later run `audit verify --expect-head {s}:{h}`.");
+                }
+                println!("Note: tamper-evident, not tamper-proof: anyone who can write the database can rebuild the chain");
+                println!("unless you compare against a head recorded elsewhere.");
             });
             if !r.ok {
                 return Err(CliError::new(
                     ErrorCode::Storage,
-                    format!("audit chain broken at event {:?}", r.first_bad_seq),
+                    format!("audit verification failed: {}", r.detail),
                 ));
             }
         }
@@ -463,6 +551,18 @@ fn run_with_broker(cmd: Command, b: &mut Broker, out: &Out) -> CliResult {
 fn simulate(b: &mut Broker, args: SimulateArgs, out: &Out) -> CliResult {
     let request: ComputeRequest = match &args.request_file {
         Some(file) => {
+            let size = std::fs::metadata(file)
+                .map_err(|e| CliError::new(ErrorCode::Io, format!("{}: {e}", file.display())))?
+                .len();
+            if size > compute_toll_protocol::MAX_REQUEST_BYTES {
+                return Err(CliError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "request file is {size} bytes; the limit is {}",
+                        compute_toll_protocol::MAX_REQUEST_BYTES
+                    ),
+                ));
+            }
             let text = std::fs::read_to_string(file)
                 .map_err(|e| CliError::new(ErrorCode::Io, format!("{}: {e}", file.display())))?;
             serde_json::from_str(&text).map_err(|e| {

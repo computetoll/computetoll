@@ -19,8 +19,8 @@ use compute_toll_hardware::{BackendStatus, Device, Hardware, Telemetry};
 use compute_toll_metering::{self as metering, EndReason, PriceTerms};
 use compute_toll_payments::{MockPayments, NoPayments, PaymentAdapter, PaymentError};
 use compute_toll_policy::{
-    DEFAULT_POLICY_YAML, Decision, DeviceState, Environment, Outcome, Policy, RequestFacts,
-    ValidatedPolicy, evaluate,
+    DEFAULT_POLICY_YAML, Decision, DeviceState, Environment, Outcome, Policy, ReasonCode,
+    RequestFacts, ValidatedPolicy, evaluate,
 };
 use compute_toll_protocol::{
     ComputeRequest, ElapsedSource, LeaseState, Offer, PROTOCOL_VERSION, PaymentSummary, Receipt,
@@ -52,9 +52,42 @@ pub struct Broker {
     settings: Settings,
     trust: TrustStore,
     store: Store,
-    hardware: Hardware,
+    /// Opened on first use, so commands that don't need hardware never load
+    /// a vendor library.
+    hardware: std::sync::OnceLock<Hardware>,
     payments: Box<dyn PaymentAdapter>,
     clock: Arc<dyn Clock>,
+    sweep_warnings: Vec<String>,
+}
+
+/// Map a re-evaluation at accept/start time to a refusal, if any.
+fn gate_refusal(recheck: &Decision, r: &LeaseRecord) -> Option<BrokerError> {
+    let detail = recheck
+        .reasons
+        .first()
+        .map(|x| x.detail.clone())
+        .unwrap_or_default();
+    match recheck.outcome {
+        Outcome::Deny => {
+            let capacity = recheck.reasons.iter().any(|x| {
+                matches!(
+                    x.code,
+                    ReasonCode::CapacityExhausted | ReasonCode::InsufficientDevices
+                )
+            });
+            Some(if capacity {
+                BrokerError::Capacity(detail)
+            } else {
+                BrokerError::PolicyRefused(detail)
+            })
+        }
+        // The rule now requires owner approval, and this lease never got it.
+        Outcome::ApprovalRequired if r.approved_at.is_none() => Some(BrokerError::PolicyRefused(
+            "the current policy requires owner approval; ask the requester to submit a new request"
+                .into(),
+        )),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -97,6 +130,7 @@ pub struct StatusReport {
     pub devices: usize,
     pub trusted_identities: usize,
     pub open_leases: Vec<(String, usize)>,
+    pub warnings: Vec<String>,
     pub daemon: &'static str,
 }
 
@@ -150,6 +184,9 @@ fn environment(db: &Db<'_>, now: Timestamp, devices: Vec<DeviceState>) -> Result
     })
 }
 
+/// Append a lease event. Every lease event carries `record_sha256`, the hash
+/// of the lease record as currently stored, so `audit verify` can detect
+/// edits to lease records and receipts.
 fn event(
     db: &Db<'_>,
     at: Timestamp,
@@ -157,6 +194,13 @@ fn event(
     r: &LeaseRecord,
     data: serde_json::Value,
 ) -> Result<()> {
+    let mut data = data;
+    if let serde_json::Value::Object(map) = &mut data {
+        map.insert(
+            "record_sha256".into(),
+            json!(compute_toll_audit::record_digest(&r.to_row().record)),
+        );
+    }
     db.append_event(at, kind, Some(&r.id), Some(&r.request.id), &data)?;
     Ok(())
 }
@@ -212,39 +256,66 @@ fn make_offer(
     }
 }
 
-fn cancel_payment(
-    db: &Db<'_>,
-    payments: &dyn PaymentAdapter,
-    record: &mut LeaseRecord,
-    now: Timestamp,
-) -> Result<()> {
-    if let Some(p) = record.payment.as_mut().filter(|p| p.status == "authorized") {
-        payments
-            .cancel(&format!("{}:cancel", record.id), &p.authorization)
-            .map_err(BrokerError::Payment)?;
-        p.status = "cancelled".into();
-        let auth = p.authorization.id.clone();
-        event(
-            db,
-            now,
-            "payment_cancelled",
-            record,
-            json!({"authorization_id": auth}),
-        )?;
+/// The adapter that settles a payment is the one that authorised it, not
+/// whatever is configured now. Switching `payments.adapter` therefore cannot
+/// strand an outstanding authorisation.
+fn settlement_adapter(name: &str) -> Box<dyn PaymentAdapter> {
+    match name {
+        "mock" => Box::new(MockPayments {
+            outcome: compute_toll_payments::MockOutcome::Approve,
+        }),
+        _ => Box::new(NoPayments),
     }
-    Ok(())
 }
 
+/// Release a payment hold. Never fails the caller: a failed cancellation is
+/// recorded on the lease and in the audit log for the owner to reconcile.
+fn cancel_payment(db: &Db<'_>, record: &mut LeaseRecord, now: Timestamp) -> Result<()> {
+    let Some(p) = record.payment.as_mut().filter(|p| p.status == "authorized") else {
+        return Ok(());
+    };
+    let auth = p.authorization.id.clone();
+    match settlement_adapter(&p.adapter).cancel(&format!("{}:cancel", record.id), &p.authorization)
+    {
+        Ok(()) => {
+            p.status = "cancelled".into();
+            event(
+                db,
+                now,
+                "payment_cancelled",
+                record,
+                json!({"authorization_id": auth}),
+            )
+        }
+        Err(e) => {
+            p.status = "cancel_failed".into();
+            record.failure = Some(format!("payment cancellation failed: {e}"));
+            event(
+                db,
+                now,
+                "payment_cancel_failed",
+                record,
+                json!({"authorization_id": auth, "detail": e.to_string()}),
+            )
+        }
+    }
+}
+
+/// End an active lease: bill, capture, issue a receipt and transition.
+/// A capture failure does not block completion or revocation; it is recorded
+/// (`capture_failed`) for the owner to reconcile. `ended_at` is when the lease
+/// ended (possibly in the past, for an expired reservation); audit events are
+/// stamped with `now`, the time they are written.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     db: &Db<'_>,
-    payments: &dyn PaymentAdapter,
     provider_id: &str,
     record: &mut LeaseRecord,
     end: EndReason,
     elapsed: Duration,
     source: ElapsedSource,
     ended_at: Timestamp,
+    now: Timestamp,
     note: &str,
 ) -> Result<()> {
     let expected = record.state;
@@ -255,30 +326,42 @@ fn finish(
     let bill = metering::bill(&offer.terms, elapsed, end)
         .map_err(|e| BrokerError::InvalidInput(e.to_string()))?;
     let mut summary = None;
+    let mut capture_event = None;
     if let Some(p) = record.payment.as_mut() {
-        let cap = payments
-            .capture(
-                &format!("{}:capture", record.id),
-                &p.authorization,
-                bill.amount,
-            )
-            .map_err(BrokerError::Payment)?;
-        p.capture = Some(cap.clone());
-        p.status = "captured".into();
+        let adapter = settlement_adapter(&p.adapter);
+        let (status, capture_id) = match adapter.capture(
+            &format!("{}:capture", record.id),
+            &p.authorization,
+            bill.amount,
+        ) {
+            Ok(cap) => {
+                let id = cap.id.clone();
+                capture_event = Some((
+                    "payment_captured",
+                    json!({"capture_id": cap.id, "amount": cap.amount, "simulated": cap.simulated}),
+                ));
+                p.capture = Some(cap);
+                ("captured", Some(id))
+            }
+            Err(e) => {
+                capture_event = Some((
+                    "payment_capture_failed",
+                    json!({"amount": bill.amount, "detail": e.to_string()}),
+                ));
+                ("capture_failed", None)
+            }
+        };
+        p.status = status.into();
         summary = Some(PaymentSummary {
             adapter: p.adapter.clone(),
             simulated: p.simulated,
             authorization_id: Some(p.authorization.id.clone()),
-            capture_id: Some(cap.id.clone()),
-            status: "captured".into(),
+            capture_id,
+            status: status.into(),
         });
-        event(
-            db,
-            ended_at,
-            "payment_captured",
-            record,
-            json!({"capture_id": cap.id, "amount": cap.amount, "simulated": cap.simulated}),
-        )?;
+        if status == "capture_failed" {
+            record.failure = Some("payment capture failed; reconcile manually".into());
+        }
     }
     let receipt = Receipt {
         version: PROTOCOL_VERSION,
@@ -292,7 +375,7 @@ fn finish(
         elapsed_source: source,
         bill: bill.clone(),
         payment: summary,
-        issued_at: ended_at,
+        issued_at: now,
         simulated: true,
     };
     record.receipt = Some(receipt.clone());
@@ -301,23 +384,97 @@ fn finish(
         EndReason::Completed => (LeaseState::Completed, "lease_completed"),
         EndReason::RevokedByOwner => (LeaseState::Revoked, "lease_revoked"),
     };
-    record.transition(to, ended_at, note)?;
+    record.transition(to, now, note)?;
     save(db, record, expected)?;
+    if let Some((k, data)) = capture_event {
+        event(db, now, k, record, data)?;
+    }
     event(
         db,
-        ended_at,
+        now,
         kind,
         record,
-        json!({"billed_ms": bill.billed_ms, "elapsed_source": source, "amount": bill.amount, "note": note}),
+        json!({"ended_at": ended_at, "billed_ms": bill.billed_ms, "elapsed_source": source, "amount": bill.amount, "note": note}),
     )?;
     event(
         db,
-        ended_at,
+        now,
         "receipt_issued",
         record,
         json!({"receipt_id": receipt.id, "amount": bill.amount}),
     )?;
     Ok(())
+}
+
+/// Process one open lease for `sweep`. Returns whether it changed.
+fn sweep_one(
+    db: &Db<'_>,
+    id: &str,
+    now: Timestamp,
+    start_window: Duration,
+    provider_id: &str,
+) -> Result<bool> {
+    let mut r = load(db, id)?;
+    let state = r.state;
+    let quote_expired = r.offer.as_ref().is_some_and(|o| o.expires_at <= now);
+    let expire_note = match state {
+        LeaseState::Quoted | LeaseState::AwaitingPayment if quote_expired => Some("quote expired"),
+        LeaseState::AwaitingApproval if ctime::add(r.created_at, APPROVAL_TTL) <= now => {
+            Some("approval window expired")
+        }
+        LeaseState::Authorized
+            if r.authorized_at
+                .is_some_and(|a| ctime::add(a, start_window) <= now) =>
+        {
+            Some("not started within the start window")
+        }
+        _ => None,
+    };
+    if let Some(note) = expire_note {
+        cancel_payment(db, &mut r, now)?;
+        r.transition(LeaseState::Expired, now, note)?;
+        save(db, &r, state)?;
+        event(db, now, "lease_expired", &r, json!({"note": note}))?;
+        return Ok(true);
+    }
+    if state == LeaseState::Active {
+        let dur = r.request.duration.get();
+        if let Some(end) = r
+            .activated_at
+            .map(|a| ctime::add(a, dur))
+            .filter(|end| *end <= now)
+        {
+            finish(
+                db,
+                provider_id,
+                &mut r,
+                EndReason::Completed,
+                dur,
+                ElapsedSource::FullReservation,
+                end,
+                now,
+                "reserved time elapsed",
+            )?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Last resort when a lease cannot be processed: take it out of the open set
+/// so it cannot block other operations, and record why.
+fn quarantine(db: &Db<'_>, id: &str, now: Timestamp, why: &str) -> Result<()> {
+    let mut r = load(db, id)?;
+    let state = r.state;
+    let to = if state.can_transition_to(LeaseState::Failed) {
+        LeaseState::Failed
+    } else {
+        LeaseState::Expired
+    };
+    r.failure = Some(why.to_string());
+    r.transition(to, now, format!("could not be processed: {why}"))?;
+    save(db, &r, state)?;
+    event(db, now, "lease_quarantined", &r, json!({"detail": why}))
 }
 
 impl Broker {
@@ -377,6 +534,15 @@ impl Broker {
             source,
         })?;
         let settings: Settings = load_yaml(&paths.settings_file())?;
+        if settings.audit.retention_days < 1 {
+            // Pruned leases take their replay nonces with them; requests live
+            // at most 1 hour, so at least a day of retention keeps replay
+            // protection intact.
+            return Err(BrokerError::Config {
+                path: paths.settings_file(),
+                detail: "audit.retention_days must be at least 1".into(),
+            });
+        }
         let trust: TrustStore = if paths.identities_file().exists() {
             load_yaml(&paths.identities_file())?
         } else {
@@ -391,7 +557,6 @@ impl Broker {
         let db_path = paths.database_file();
         let store = Store::open(&db_path)?;
         paths::restrict_file(&db_path)?;
-        let hardware = Hardware::open(settings.hardware.backend, &settings.hardware.mock);
         let payments = make_payments(&settings.payments);
         Ok(Broker {
             paths,
@@ -399,9 +564,10 @@ impl Broker {
             settings,
             trust,
             store,
-            hardware,
+            hardware: std::sync::OnceLock::new(),
             payments,
             clock,
+            sweep_warnings: Vec::new(),
         })
     }
 
@@ -418,7 +584,9 @@ impl Broker {
         &self.trust
     }
     pub fn hardware(&self) -> &Hardware {
-        &self.hardware
+        self.hardware.get_or_init(|| {
+            Hardware::open(self.settings.hardware.backend, &self.settings.hardware.mock)
+        })
     }
     pub fn payments_adapter(&self) -> &dyn PaymentAdapter {
         self.payments.as_ref()
@@ -430,10 +598,10 @@ impl Broker {
     // ----- hardware --------------------------------------------------------
 
     pub fn devices(&self) -> (Vec<DeviceReport>, Vec<String>) {
-        let (devices, warnings) = self.hardware.devices();
+        let (devices, warnings) = self.hardware().devices();
         let reports = devices
             .into_iter()
-            .map(|d| match self.hardware.telemetry(&d) {
+            .map(|d| match self.hardware().telemetry(&d) {
                 Ok(t) => DeviceReport {
                     device: d,
                     telemetry: Some(t),
@@ -644,7 +812,6 @@ impl Broker {
         let policy = &self.policy;
         let trust = &self.trust;
         let payments = self.payments.as_ref();
-
         self.store.transaction(|db| -> Result<Result<LeaseRecord>> {
             let mut r = load(db, lease_id)?;
             match r.state {
@@ -668,10 +835,9 @@ impl Broker {
             let identity = trust.resolve(&r.request.requester);
             let env = environment(db, now, states)?;
             let recheck = evaluate(&policy.policy, &facts_for(&r.request)?, &identity, &env);
-            if recheck.outcome == Outcome::Deny {
-                let detail = recheck.reasons.first().map(|x| x.detail.clone()).unwrap_or_default();
-                event(db, now, "acceptance_refused", &r, json!({"reasons": recheck.reasons}))?;
-                return Ok(Err(BrokerError::Capacity(detail)));
+            if let Some(err) = gate_refusal(&recheck, &r) {
+                event(db, now, "acceptance_refused", &r, json!({"reasons": recheck.reasons, "detail": err.to_string()}))?;
+                return Ok(Err(err));
             }
             event(db, now, "quote_accepted", &r, json!({"offer_id": offer.id}))?;
             if paid {
@@ -712,25 +878,48 @@ impl Broker {
     pub fn start(&mut self, lease_id: &str) -> Result<LeaseRecord> {
         self.sweep()?;
         let now = self.now();
-        self.store.transaction(|db| {
-            let mut r = load(db, lease_id)?;
-            if r.state != LeaseState::Authorized {
-                return Err(BrokerError::InvalidState {
-                    lease: r.id,
-                    state: r.state,
-                    action: "start",
-                });
-            }
-            r.activated_at = Some(now);
-            r.transition(
-                LeaseState::Active,
-                now,
-                "activated (simulated; nothing executed)",
-            )?;
-            save(db, &r, LeaseState::Authorized)?;
-            event(db, now, "lease_activated", &r, json!({"simulated": true}))?;
-            Ok(r)
-        })
+        let states = self.device_states();
+        let policy = &self.policy;
+        let trust = &self.trust;
+        self.store
+            .transaction(|db| -> Result<Result<LeaseRecord>> {
+                let mut r = load(db, lease_id)?;
+                if r.state != LeaseState::Authorized {
+                    return Ok(Err(BrokerError::InvalidState {
+                        lease: r.id,
+                        state: r.state,
+                        action: "start",
+                    }));
+                }
+                // Re-check the gates for the actual interval [now, now + duration)
+                // on this lease's own devices: sharing, identity, rules, schedule,
+                // idle and temperature. Its own reservation is not counted against it.
+                let identity = trust.resolve(&r.request.requester);
+                let mut env = environment(db, now, states)?;
+                env.allocated_devices.retain(|d| !r.devices.contains(d));
+                env.active_leases = env.active_leases.saturating_sub(1);
+                env.devices.retain(|d| r.devices.contains(&d.device_id));
+                let recheck = evaluate(&policy.policy, &facts_for(&r.request)?, &identity, &env);
+                if let Some(err) = gate_refusal(&recheck, &r) {
+                    event(
+                        db,
+                        now,
+                        "start_refused",
+                        &r,
+                        json!({"reasons": recheck.reasons, "detail": err.to_string()}),
+                    )?;
+                    return Ok(Err(err));
+                }
+                r.activated_at = Some(now);
+                r.transition(
+                    LeaseState::Active,
+                    now,
+                    "activated (simulated; nothing executed)",
+                )?;
+                save(db, &r, LeaseState::Authorized)?;
+                event(db, now, "lease_activated", &r, json!({"simulated": true}))?;
+                Ok(Ok(r))
+            })?
     }
 
     fn elapsed_for(
@@ -756,7 +945,6 @@ impl Broker {
     ) -> Result<LeaseRecord> {
         self.sweep()?;
         let now = self.now();
-        let payments = self.payments.as_ref();
         let provider_id = self.settings.provider_id.as_str();
         self.store.transaction(|db| {
             let mut r = load(db, lease_id)?;
@@ -770,12 +958,12 @@ impl Broker {
             let (elapsed, source) = Self::elapsed_for(&r, now, simulated_elapsed);
             finish(
                 db,
-                payments,
                 provider_id,
                 &mut r,
                 EndReason::Completed,
                 elapsed,
                 source,
+                now,
                 now,
                 "completed",
             )?;
@@ -794,7 +982,6 @@ impl Broker {
     ) -> Result<LeaseRecord> {
         self.sweep()?;
         let now = self.now();
-        let payments = self.payments.as_ref();
         let provider_id = self.settings.provider_id.as_str();
         let note = format!(
             "revoked by owner{}",
@@ -807,12 +994,12 @@ impl Broker {
                     let (elapsed, source) = Self::elapsed_for(&r, now, simulated_elapsed);
                     finish(
                         db,
-                        payments,
                         provider_id,
                         &mut r,
                         EndReason::RevokedByOwner,
                         elapsed,
                         source,
+                        now,
                         now,
                         &note,
                     )?;
@@ -821,7 +1008,7 @@ impl Broker {
                 | LeaseState::Quoted
                 | LeaseState::AwaitingPayment
                 | LeaseState::Authorized) => {
-                    cancel_payment(db, payments, &mut r, now)?;
+                    cancel_payment(db, &mut r, now)?;
                     r.ended_at = Some(now);
                     r.transition(LeaseState::Revoked, now, note.clone())?;
                     save(db, &r, s)?;
@@ -841,66 +1028,41 @@ impl Broker {
 
     /// Expire stale quotes/approvals/authorisations and complete leases whose
     /// reserved time has run out. Called before every operation.
+    ///
+    /// Each lease is processed in its own transaction. A lease that cannot be
+    /// processed is quarantined (moved to a terminal state with the reason
+    /// recorded) so it can never block the owner from other operations,
+    /// including revocation. Problems are reported in `sweep_warnings`.
     pub fn sweep(&mut self) -> Result<usize> {
         let now = self.now();
         let start_window = self.policy.policy.quotes.ttl.get();
-        let payments = self.payments.as_ref();
-        let provider_id = self.settings.provider_id.as_str();
-        self.store.transaction(|db| {
-            let mut changed = 0;
-            for row in db.list_leases(&OPEN_STATES, u32::MAX)? {
-                let mut r = LeaseRecord::from_row(&row)?;
-                let state = r.state;
-                let quote_expired = r.offer.as_ref().is_some_and(|o| o.expires_at <= now);
-                let expire_note = match state {
-                    LeaseState::Quoted | LeaseState::AwaitingPayment if quote_expired => {
-                        Some("quote expired")
-                    }
-                    LeaseState::AwaitingApproval
-                        if ctime::add(r.created_at, APPROVAL_TTL) <= now =>
-                    {
-                        Some("approval window expired")
-                    }
-                    LeaseState::Authorized
-                        if r.authorized_at
-                            .is_some_and(|a| ctime::add(a, start_window) <= now) =>
-                    {
-                        Some("not started within the start window")
-                    }
-                    _ => None,
-                };
-                if let Some(note) = expire_note {
-                    cancel_payment(db, payments, &mut r, now)?;
-                    r.transition(LeaseState::Expired, now, note)?;
-                    save(db, &r, state)?;
-                    event(db, now, "lease_expired", &r, json!({"note": note}))?;
-                    changed += 1;
-                    continue;
-                }
-                if state == LeaseState::Active {
-                    let dur = r.request.duration.get();
-                    if let Some(end) = r
-                        .activated_at
-                        .map(|a| ctime::add(a, dur))
-                        .filter(|end| *end <= now)
-                    {
-                        finish(
-                            db,
-                            payments,
-                            provider_id,
-                            &mut r,
-                            EndReason::Completed,
-                            dur,
-                            ElapsedSource::FullReservation,
-                            end,
-                            "reserved time elapsed",
-                        )?;
-                        changed += 1;
+        let provider_id = self.settings.provider_id.clone();
+        let ids = self.store.db().lease_ids_in(&OPEN_STATES)?;
+        let mut changed = 0;
+        for id in ids {
+            match self
+                .store
+                .transaction(|db| sweep_one(db, &id, now, start_window, &provider_id))
+            {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    let why = e.to_string();
+                    match self.store.transaction(|db| quarantine(db, &id, now, &why)) {
+                        Ok(()) => {
+                            changed += 1;
+                            self.sweep_warnings
+                                .push(format!("lease {id} was quarantined: {why}"));
+                        }
+                        Err(e2) => self
+                            .sweep_warnings
+                            .push(format!("lease {id} could not be processed: {why}; {e2}")),
                     }
                 }
             }
-            Ok(changed)
-        })
+        }
+        self.sweep_warnings.dedup();
+        Ok(changed)
     }
 
     pub fn lease(&mut self, id: &str) -> Result<LeaseRecord> {
@@ -968,24 +1130,58 @@ impl Broker {
     // ----- policy & identities --------------------------------------------
 
     /// Edit the policy by path; writes only if the result validates.
+    /// Edit the policy by path; writes only if the result validates. The
+    /// read-modify-write happens under the database write lock, so concurrent
+    /// edits from other processes cannot be lost.
     pub fn set_policy(&mut self, path: &str, value: &str) -> Result<ValidatedPolicy> {
         let file = self.paths.policy_file();
-        let text = std::fs::read_to_string(&file)?;
-        let (yaml, validated) =
-            compute_toll_policy::edit::set_path(&text, path, value).map_err(|source| {
-                BrokerError::Policy {
-                    path: file.clone(),
-                    source,
-                }
-            })?;
-        let header = "# Compute Toll policy (edited with `compute-toll policy set`; comments are not preserved).\n";
-        paths::write_private(&file, &format!("{header}{yaml}"))?;
         let now = self.now();
-        self.store.db().append_event(now, "policy_changed", None, None, &json!({
-            "path": path, "value": value, "old_digest": self.policy.digest, "new_digest": validated.digest,
-        }))?;
+        let old_digest = self.policy.digest.clone();
+        let validated = self.store.transaction(|db| -> Result<ValidatedPolicy> {
+            let text = std::fs::read_to_string(&file)?;
+            let (yaml, validated) = compute_toll_policy::edit::set_path(&text, path, value)
+                .map_err(|source| BrokerError::Policy { path: file.clone(), source })?;
+            let header = "# Compute Toll policy (edited with `compute-toll policy set`; comments are not preserved).\n";
+            paths::write_private(&file, &format!("{header}{yaml}"))?;
+            db.append_event(now, "policy_changed", None, None, &json!({
+                "path": path, "value": value, "old_digest": old_digest, "new_digest": validated.digest,
+            }))?;
+            Ok(validated)
+        })?;
         self.policy = validated.clone();
         Ok(validated)
+    }
+
+    /// Re-read, modify and rewrite the trust store under the database write
+    /// lock so concurrent CLI processes cannot lose each other's changes.
+    fn edit_trust(
+        &mut self,
+        kind: &str,
+        data: serde_json::Value,
+        f: impl FnOnce(&mut TrustStore) -> bool,
+    ) -> Result<bool> {
+        let file = self.paths.identities_file();
+        let now = self.now();
+        let updated = self.store.transaction(|db| -> Result<Option<TrustStore>> {
+            let mut trust: TrustStore = if file.exists() {
+                load_yaml(&file)?
+            } else {
+                TrustStore::default()
+            };
+            if !f(&mut trust) {
+                return Ok(None);
+            }
+            paths::write_private(&file, &trust.to_yaml())?;
+            db.append_event(now, kind, None, None, &data)?;
+            Ok(Some(trust))
+        })?;
+        match updated {
+            Some(t) => {
+                self.trust = t;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub fn add_identity(
@@ -994,40 +1190,25 @@ impl Broker {
         category: Category,
         note: Option<String>,
     ) -> Result<()> {
-        self.trust.identities.retain(|t| t.id != id);
-        self.trust.identities.push(TrustedIdentity {
-            id: id.clone(),
-            category: category.clone(),
-            note,
-        });
-        paths::write_private(&self.paths.identities_file(), &self.trust.to_yaml())?;
-        let now = self.now();
-        self.store.db().append_event(
-            now,
-            "identity_trusted",
-            None,
-            None,
-            &json!({"requester_id": id, "category": category}),
-        )?;
+        let data = json!({"requester_id": id, "category": category});
+        self.edit_trust("identity_trusted", data, |t| {
+            t.identities.retain(|x| x.id != id);
+            t.identities.push(TrustedIdentity {
+                id: id.clone(),
+                category: category.clone(),
+                note,
+            });
+            true
+        })?;
         Ok(())
     }
 
     pub fn remove_identity(&mut self, id: &RequesterId) -> Result<bool> {
-        let before = self.trust.identities.len();
-        self.trust.identities.retain(|t| &t.id != id);
-        if self.trust.identities.len() == before {
-            return Ok(false);
-        }
-        paths::write_private(&self.paths.identities_file(), &self.trust.to_yaml())?;
-        let now = self.now();
-        self.store.db().append_event(
-            now,
-            "identity_untrusted",
-            None,
-            None,
-            &json!({"requester_id": id}),
-        )?;
-        Ok(true)
+        self.edit_trust("identity_untrusted", json!({"requester_id": id}), |t| {
+            let before = t.identities.len();
+            t.identities.retain(|x| &x.id != id);
+            t.identities.len() != before
+        })
     }
 
     // ----- audit & status --------------------------------------------------
@@ -1036,8 +1217,10 @@ impl Broker {
         Ok(self.store.db().list_events(filter)?)
     }
 
-    pub fn verify_audit(&self) -> Result<ChainReport> {
-        Ok(self.store.db().verify_chain()?)
+    /// Verify the audit chain and lease records. `expected_head` is a
+    /// `(seq, hash)` the owner recorded earlier, outside this machine.
+    pub fn verify_audit(&self, expected_head: Option<(i64, &str)>) -> Result<ChainReport> {
+        Ok(self.store.db().verify_chain(expected_head)?)
     }
 
     pub fn prune(&mut self) -> Result<(u64, u64)> {
@@ -1078,10 +1261,11 @@ impl Broker {
             policy_warnings: self.policy.warnings.clone(),
             payments_adapter: self.payments.name().to_string(),
             payments_simulated: self.payments.is_simulated(),
-            backends: self.hardware.statuses().to_vec(),
-            devices: self.hardware.devices().0.len(),
+            backends: self.hardware().statuses().to_vec(),
+            devices: self.hardware().devices().0.len(),
             trusted_identities: self.trust.identities.len(),
             open_leases,
+            warnings: self.sweep_warnings.clone(),
             daemon: "not implemented in v0.1 (the CLI talks to the local database directly)",
         })
     }

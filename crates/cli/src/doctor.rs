@@ -96,7 +96,7 @@ pub fn run(paths: &Paths, out: &Out) -> Result<(), CliError> {
                         }
                     ),
                 ));
-                match b.verify_audit() {
+                match b.verify_audit(None) {
                     Ok(r) if r.ok => checks.push(check(
                         "audit",
                         "ok",

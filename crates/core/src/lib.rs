@@ -11,6 +11,7 @@ pub mod identity;
 pub mod ids;
 pub mod money;
 pub mod resource;
+pub mod text;
 
 pub use clock::{Clock, ManualClock, SystemClock, Timestamp};
 pub use duration::{HumanDuration, format_duration, parse_duration};

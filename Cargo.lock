@@ -220,7 +220,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compute-toll"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -233,6 +233,7 @@ dependencies = [
  "compute-toll-protocol",
  "jiff",
  "predicates",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -240,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-audit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "jiff",
@@ -254,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-broker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-audit",
  "compute-toll-core",
@@ -265,6 +266,7 @@ dependencies = [
  "compute-toll-protocol",
  "directories",
  "jiff",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -274,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff",
  "rust_decimal",
@@ -286,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-hardware"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-core",
  "jiff",
@@ -298,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-metering"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-core",
  "rust_decimal",
@@ -308,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-payments"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-core",
  "hex",
@@ -319,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-core",
  "compute-toll-hardware",
@@ -335,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "compute-toll-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compute-toll-core",
  "compute-toll-metering",

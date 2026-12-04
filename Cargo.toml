@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -21,14 +21,14 @@ repository = "https://github.com/computetoll/computetoll"
 authors = ["Compute Toll contributors"]
 
 [workspace.dependencies]
-compute-toll-core = { path = "crates/core", version = "0.1.0" }
-compute-toll-hardware = { path = "crates/hardware", version = "0.1.0", default-features = false }
-compute-toll-metering = { path = "crates/metering", version = "0.1.0" }
-compute-toll-policy = { path = "crates/policy", version = "0.1.0" }
-compute-toll-protocol = { path = "crates/protocol", version = "0.1.0" }
-compute-toll-payments = { path = "crates/payments", version = "0.1.0" }
-compute-toll-audit = { path = "crates/audit", version = "0.1.0" }
-compute-toll-broker = { path = "crates/broker", version = "0.1.0", default-features = false }
+compute-toll-core = { path = "crates/core", version = "0.1.1" }
+compute-toll-hardware = { path = "crates/hardware", version = "0.1.1", default-features = false }
+compute-toll-metering = { path = "crates/metering", version = "0.1.1" }
+compute-toll-policy = { path = "crates/policy", version = "0.1.1" }
+compute-toll-protocol = { path = "crates/protocol", version = "0.1.1" }
+compute-toll-payments = { path = "crates/payments", version = "0.1.1" }
+compute-toll-audit = { path = "crates/audit", version = "0.1.1" }
+compute-toll-broker = { path = "crates/broker", version = "0.1.1", default-features = false }
 
 anyhow = "1.0.100"
 jiff = { version = "1.1.0", features = ["serde"] }
