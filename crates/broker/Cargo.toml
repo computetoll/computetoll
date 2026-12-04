@@ -1,0 +1,34 @@
+[package]
+name = "compute-toll-broker"
+description = "The Compute Toll local service: identity, policy, quotes, leases, metering, payments and audit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["nvml"]
+nvml = ["compute-toll-hardware/nvml"]
+
+[dependencies]
+compute-toll-core.workspace = true
+compute-toll-hardware.workspace = true
+compute-toll-metering.workspace = true
+compute-toll-policy.workspace = true
+compute-toll-protocol.workspace = true
+compute-toll-payments.workspace = true
+compute-toll-audit.workspace = true
+jiff.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

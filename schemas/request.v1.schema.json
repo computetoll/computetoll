@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/computetoll/computetoll/schemas/request.v1.schema.json",
+  "title": "Compute Toll request (protocol version 1)",
+  "description": "A cooperative request for compute. The implementation in crates/protocol is authoritative; this schema documents it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "id", "requester", "resource", "quantity", "duration", "nonce", "expires_at"],
+  "properties": {
+    "version": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "description": "Idempotency key." },
+    "requester": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9._:@-]{1,128}$" },
+        "claimed_category": { "type": "string", "description": "Self-asserted; recorded, never trusted." }
+      }
+    },
+    "resource": { "enum": ["gpu", "cpu", "memory", "storage", "bandwidth"], "description": "Only gpu is leasable in v0.1." },
+    "quantity": { "type": "integer", "minimum": 1, "maximum": 64 },
+    "duration": { "type": "string", "pattern": "^([0-9]+[dhms])+$", "examples": ["60m", "1h30m"] },
+    "purpose": { "type": "string", "maxLength": 200 },
+    "max_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["amount", "currency"],
+      "properties": {
+        "amount": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
+        "currency": { "enum": ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY"] }
+      }
+    },
+    "nonce": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" },
+    "expires_at": { "type": "string", "format": "date-time", "description": "Must be in the future and at most 1 hour ahead." }
+  }
+}

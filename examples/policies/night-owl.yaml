@@ -1,0 +1,41 @@
+# Share only overnight and on weekends, never on Friday evenings.
+# Paid commercial use at USD 6.00/GPU-hour; free for verified academics
+# on short jobs; everything else needs your approval.
+version: 1
+sharing:
+  enabled: true
+  default_decision: require_approval
+  require_verified_identity: true
+resources:
+  gpu:
+    enabled: true
+    idle_only: true
+    max_utilization_percent: 15
+    max_temperature_celsius: 70
+    max_concurrent_leases: 1
+    max_lease_duration: 6h
+    schedule:
+      timezone: local
+      allowed:
+        - { days: [mon, tue, wed, thu, fri], start: "23:00", end: "07:00" }
+        - { days: [sat, sun], start: "00:00", end: "00:00" }
+      reserved:
+        - { days: [fri], start: "18:00", end: "23:59" }
+pricing:
+  enabled: true
+  currency: USD
+  gpu_hour: "6.00"
+  minimum_charge: "1.00"
+quotes:
+  ttl: 10m
+rules:
+  - name: academic-short-jobs
+    requester_category: verified_academic
+    max_duration: 2h
+    decision: allow
+  - name: commercial
+    requester_category: verified_commercial
+    decision: require_payment
+  - name: blocked-partner
+    requester_id: blocked.example.com
+    decision: deny

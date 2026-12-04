@@ -1,0 +1,24 @@
+[package]
+name = "compute-toll-policy"
+description = "Deterministic policy engine for Compute Toll: allow, deny, approval-required and payment-required decisions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+compute-toll-core.workspace = true
+compute-toll-hardware.workspace = true
+compute-toll-metering.workspace = true
+jiff.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

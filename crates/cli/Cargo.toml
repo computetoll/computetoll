@@ -1,0 +1,41 @@
+[package]
+name = "compute-toll"
+description = "Compute Toll CLI: local-first governance for your compute. Your hardware. Your rules. Your rate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "compute-toll"
+path = "src/main.rs"
+
+[features]
+default = ["nvml"]
+nvml = ["compute-toll-broker/nvml"]
+
+[dependencies]
+compute-toll-core.workspace = true
+compute-toll-hardware.workspace = true
+compute-toll-metering.workspace = true
+compute-toll-policy.workspace = true
+compute-toll-protocol.workspace = true
+compute-toll-audit.workspace = true
+compute-toll-broker.workspace = true
+jiff.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jiff.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

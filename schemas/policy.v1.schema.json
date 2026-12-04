@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/computetoll/computetoll/schemas/policy.v1.schema.json",
+  "title": "Compute Toll policy (version 1)",
+  "description": "Structural schema for compute-toll.yaml. Semantic rules (contradictions, unreachable rules, currency precision) are enforced by `compute-toll policy validate`, which is authoritative.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "sharing", "pricing"],
+  "$defs": {
+    "amount": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,6})?$", "description": "Quoted decimal; numbers are rejected." },
+    "duration": { "type": "string", "pattern": "^([0-9]+[dhms])+$" },
+    "hhmm": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end"],
+      "properties": {
+        "days": { "type": "array", "minItems": 1, "items": { "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] } },
+        "start": { "$ref": "#/$defs/hhmm" },
+        "end": { "$ref": "#/$defs/hhmm" }
+      }
+    }
+  },
+  "properties": {
+    "version": { "const": 1 },
+    "sharing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "default_decision": { "enum": ["deny", "require_approval"] },
+        "require_verified_identity": { "type": "boolean" }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gpu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "idle_only": { "type": "boolean" },
+            "max_utilization_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "max_temperature_celsius": { "type": "integer", "minimum": 1, "maximum": 120 },
+            "max_concurrent_leases": { "type": "integer", "minimum": 1 },
+            "max_lease_duration": { "$ref": "#/$defs/duration" },
+            "schedule": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "timezone": { "enum": ["local", "utc"] },
+                "allowed": { "type": "array", "items": { "$ref": "#/$defs/window" } },
+                "reserved": { "type": "array", "items": { "$ref": "#/$defs/window" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "pricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "currency", "gpu_hour"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "currency": { "enum": ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY"] },
+        "gpu_hour": { "$ref": "#/$defs/amount" },
+        "minimum_charge": { "$ref": "#/$defs/amount" }
+      }
+    },
+    "quotes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "ttl": { "$ref": "#/$defs/duration" } }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "decision"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "requester_category": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+          "requester_id": { "type": "string", "pattern": "^[A-Za-z0-9._:@-]{1,128}$" },
+          "purposes": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "resource": { "const": "gpu" },
+          "max_duration": { "$ref": "#/$defs/duration" },
+          "decision": { "enum": ["allow", "deny", "require_approval", "require_payment"] },
+          "rate": { "$ref": "#/$defs/amount" }
+        }
+      }
+    }
+  }
+}
